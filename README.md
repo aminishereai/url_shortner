@@ -1,5 +1,9 @@
 # URL Shortener API
 
+
+> Most URL shortener tutorials stop at insert-and-redirect. This one has the caching, observability, and error handling a real production service needs under real traffic.
+>
+>
 > A production-ready REST API that maps long URLs to short, shareable codes — built with FastAPI, Redis, and Docker Compose.
 
 -----
