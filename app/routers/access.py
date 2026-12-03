@@ -16,7 +16,10 @@ router = APIRouter(
 
 @router.get("/")
 async def get_all(r : cache.RedisDep):
-    keys = await r.keys()
+    # SCAN instead of KEYS so listing never blocks Redis on a large keyspace
+    keys = [key async for key in r.scan_iter(count=100)]
+    if not keys:
+        return {}
     values = await r.mget(keys)
     kvpairs = dict(zip(keys , values))
     return kvpairs

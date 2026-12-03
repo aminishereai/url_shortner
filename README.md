@@ -1,5 +1,7 @@
 # URL Shortener API
 
+![Python](https://img.shields.io/badge/python-3.12-blue) ![FastAPI](https://img.shields.io/badge/FastAPI-async-teal) ![Redis](https://img.shields.io/badge/Redis-cache-red) ![Docker](https://img.shields.io/badge/Docker-compose-2496ED) [![tests](https://github.com/aminishereai/url_shortner/actions/workflows/tests.yml/badge.svg)](https://github.com/aminishereai/url_shortner/actions/workflows/tests.yml)
+
 
 > Most URL shortener tutorials stop at insert-and-redirect. This one has the caching, observability, and error handling a real production service needs under real traffic.
 >
@@ -11,7 +13,7 @@
 ## The Problem
 
 Long URLs are ugly, break in emails, and blow past character limits on social platforms.
-This API solves that by accepting any URL and returning a short code (e.g. `go.io/xK3pQz`) that permanently redirects to the original. It’s the same core problem Bitly, TinyURL, and every link-in-bio tool solves — rebuilt from scratch to understand what actually happens under the hood.
+This API solves that by accepting any URL and returning a short code (e.g. `/urls/JW6uXC`) that permanently redirects to the original. It’s the same core problem Bitly, TinyURL, and every link-in-bio tool solves — rebuilt from scratch to understand what actually happens under the hood.
 
 -----
 
@@ -21,7 +23,7 @@ This API solves that by accepting any URL and returning a short code (e.g. `go.i
 |-----------------------|----------------------------------------------------------------------------------------------------------------|
 |**FastAPI**            |Async-native Python web framework; generates OpenAPI docs automatically; type-safe request/response via Pydantic|
 |**Redis**              |Sub-millisecond key-value lookups; a short code → URL mapping is a perfect fit; TTL support built in            |
-|**aioredis / redis-py**|Async Redis client so the event loop never blocks on I/O                                                        |
+|**redis-py (asyncio)**  |Async Redis client so the event loop never blocks on I/O                                                        |
 |**Docker Compose**     |One command to spin up the full stack; Redis and the API run in isolated containers with a shared network       |
 |**python-json-logger** |Structured JSON logs — parseable by Datadog, Loki, CloudWatch out of the box                                    |
 
@@ -43,28 +45,29 @@ Redis                      ← stores short_code → original_url mappings
 Docker network (bridge)    ← api + redis containers; Redis never exposed publicly
 ```
 
-Short code generation uses **base62 encoding** of an MD5/SHA hash of the original URL. This is deterministic — submitting the same URL twice returns the same code (idempotent).
+Short code generation uses **base62 encoding** of a SHA-256 hash of the original URL. This is deterministic — submitting the same URL twice returns the same code (idempotent).
 
 -----
 
 ## API Endpoints
 
-|Method|Endpoint               |Description                         |Request Body                    |Response                                                       |
-|------|-----------------------|------------------------------------|--------------------------------|---------------------------------------------------------------|
-|`POST`|`/shorten`             |Shorten a URL                       |`{"url": "https://example.com"}`|`{"short_code": "xK3pQz", "short_url": "https://go.io/xK3pQz"}`|
-|`GET` |`/{short_code}`        |Redirect to original URL            |—                               |`HTTP 307` to original URL                                     |
-|`GET` |`/resolve/{short_code}`|Get original URL without redirecting|—                               |`{"original_url": "https://example.com"}`                      |
-|`GET` |`/health`              |Service health check                |—                               |`{"status": "ok", "redis": "connected"}`                       |
+| Method | Endpoint | Description | Response |
+|---|---|---|---|
+| `POST` | `/urls/?url=<long-url>` | Shorten a URL | `{"url": "...", "hash": "http://localhost:8080/urls/JW6uXC"}` |
+| `GET` | `/urls/{code}` | Redirect to the original URL | `308 Permanent Redirect` |
+| `GET` | `/urls/` | List stored mappings (dev helper, uses `SCAN` not `KEYS`) | `{"JW6uXC": "https://..."}` |
+| `GET` | `/health` | Liveness + Redis check | `{"status": "ok", "redis": "connected"}` or `503` |
+| `GET` | `/docs` | Swagger UI | |
 
-**Error format (RFC 7807):**
+**Error format (RFC 7807)**, the same shape for 404s and validation errors:
 
 ```json
 {
-  "type": "https://example.com/errors/invalid-url",
-  "title": "Invalid URL",
-  "status": 422,
-  "detail": "URL must begin with http:// or https://",
-  "instance": "/shorten"
+  "type": "about:blank",
+  "title": "Not Found",
+  "status": 404,
+  "detail": "Key not found",
+  "instance": "/urls/doesnotexist"
 }
 ```
 
@@ -83,16 +86,15 @@ cd url_shortner
 docker compose up --build
 
 # 3. The API is now running at:
-#    http://localhost:8000
-#    Swagger UI: http://localhost:8000/docs
+#    http://localhost:8080
+#    Swagger UI: http://localhost:8080/docs
 
 # 4. Shorten your first URL
-curl -X POST http://localhost:8000/shorten \
-  -H "Content-Type: application/json" \
-  -d '{"url": "https://github.com/aminishereai/url_shortner"}'
+curl -X POST "http://localhost:8080/urls/?url=https://github.com/aminishereai/url_shortner"
+# {"url":"https://github.com/aminishereai/url_shortner","hash":"http://localhost:8080/urls/JW6uXC"}
 
 # 5. Follow the redirect
-curl -L http://localhost:8000/{short_code}
+curl -L http://localhost:8080/urls/JW6uXC
 ```
 
 **Run without Docker (local dev):**
@@ -100,7 +102,14 @@ curl -L http://localhost:8000/{short_code}
 ```bash
 pip install uv
 uv sync
-uvicorn app.main:app --reload
+uv run python main.py        # needs a local Redis on localhost:6379
+```
+
+**Run the tests** (in-memory fake Redis, no Docker needed):
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q
 ```
 
 -----
@@ -108,7 +117,7 @@ uvicorn app.main:app --reload
 ## Design Decisions
 
 **1. Base62 encoding over random IDs**
-Short codes are derived by taking the first 7 characters of a base62-encoded MD5 hash of the original URL. This gives 62⁷ ≈ 3.5 trillion possible codes — enough for any real-world use — and makes the operation idempotent. Submitting `https://google.com` twice returns the same code, which avoids bloating Redis with duplicates.
+Short codes are the first 6 characters of a base62-encoded SHA-256 hash of the original URL. That gives 62⁶ ≈ 56.8 billion possible codes and makes the operation idempotent. Keys are written with `SET NX`, so an existing mapping is never overwritten. Submitting `https://google.com` twice returns the same code, which avoids bloating Redis with duplicates.
 
 **2. Redis connection pooling**
 A single `ConnectionPool` is created at startup (via FastAPI’s `lifespan` context) and shared across all requests. Without pooling, each request would open and close its own TCP connection to Redis, which is expensive under load. With a pool of 10 connections, the application handles concurrent requests efficiently without connection exhaustion.
@@ -117,7 +126,7 @@ A single `ConnectionPool` is created at startup (via FastAPI’s `lifespan` cont
 All errors — invalid URL, missing short code, Redis timeout — return a structured JSON body following the RFC 7807 “Problem Details” spec. This means clients (mobile apps, frontend, third-party integrations) always get machine-readable errors with a consistent shape, not inconsistent HTML 500 pages or ad-hoc JSON.
 
 **4. URL validation before storage**
-Input is validated with Pydantic’s `HttpUrl` type, which enforces a valid scheme (`http://` or `https://`), a parseable host, and rejects empty strings. This prevents garbage data from entering Redis and closes off a class of redirect-to-localhost / SSRF-adjacent abuse where attackers submit `http://169.254.169.254/` (AWS metadata endpoint) or `file:///etc/passwd` as the target URL.
+Input is validated with Pydantic’s `HttpUrl` type, which enforces a valid scheme (`http://` or `https://`), a parseable host, and rejects empty strings. This keeps garbage out of Redis and rejects non-web schemes such as `file:///etc/passwd` or `javascript:`. Blocking private and link-local targets (e.g. `http://169.254.169.254/`, the cloud metadata endpoint) is the next hardening step.
 
 -----
 
@@ -134,6 +143,12 @@ The RFC 7807 error format was new to me. I was just returning `{"error": "invali
 I also learned that `aioredis` as a standalone package is deprecated since `redis-py` 4.2 absorbed async support. I had both in my dependencies — a redundancy I only caught while reading the changelog. Details like that matter when you’re maintaining a production service.
 
 The hardest part wasn’t the code. It was resisting the urge to add features (custom codes, analytics, expiry UI) before the foundation was solid. Scope creep is real even on personal projects.
+
+-----
+
+## Tests
+
+`tests/test_api.py` covers health, shorten + redirect, idempotent codes, and RFC 7807 bodies for 404 and 422 responses.
 
 -----
 
